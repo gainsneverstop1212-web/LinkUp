@@ -36,6 +36,92 @@ const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/data
 const APP_URL = "https://html2910.github.io/LinkUp/";
 const BOT_ID = "weather_assistant";
 
+// Apple Music web catalog fallback for /music. The public iTunes Search API
+// rate-limits Cloudflare Worker egress IPs (403/429) and the old Google Apps
+// Script proxy now returns HTML, so when those fail we query the same catalog
+// the music.apple.com web player uses, with the web player's public token
+// (extracted from its JS bundle and cached in-isolate for 6 hours), then map
+// the response into the iTunes Search format LinkUp already understands.
+let _appleWebTokens = null;
+let _appleWebTokensAt = 0;
+
+async function getAppleWebTokens(headers) {
+  if (_appleWebTokens && Date.now() - _appleWebTokensAt < 6 * 3600000) return _appleWebTokens;
+  const cacheKey = new Request("https://linkup-push.internal/apple-web-tokens");
+  try {
+    const cached = await caches.default.match(cacheKey);
+    if (cached) {
+      const tokens = await cached.json();
+      if (Array.isArray(tokens) && tokens.length) {
+        _appleWebTokens = tokens;
+        _appleWebTokensAt = Date.now();
+        return tokens;
+      }
+    }
+  } catch { /* cache is best-effort */ }
+  const pageRes = await fetch("https://music.apple.com/hk/search", {
+    headers,
+    signal: AbortSignal.timeout(8000)
+  });
+  const html = await pageRes.text();
+  const scriptMatch = html.match(/src="(\/assets\/index[^"]+\.js)"/);
+  if (!scriptMatch) throw new Error("Apple web player script not found");
+  const jsRes = await fetch(`https://music.apple.com${scriptMatch[1]}`, {
+    headers,
+    signal: AbortSignal.timeout(10000)
+  });
+  const js = await jsRes.text();
+  const tokens = [...new Set(js.match(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g) || [])];
+  if (!tokens.length) throw new Error("Apple web token not found");
+  _appleWebTokens = tokens;
+  _appleWebTokensAt = Date.now();
+  try {
+    await caches.default.put(cacheKey, new Response(JSON.stringify(tokens), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=21600" }
+    }));
+  } catch { /* cache is best-effort */ }
+  return tokens;
+}
+
+async function searchAppleCatalog(term, headers) {
+  const tokens = await getAppleWebTokens(headers);
+  let lastStatus = 0;
+  for (const token of tokens) {
+    const res = await fetch(
+      `https://amp-api.music.apple.com/v1/catalog/hk/search?term=${encodeURIComponent(term)}&types=songs&limit=15`,
+      {
+        headers: {
+          ...headers,
+          "Authorization": `Bearer ${token}`,
+          "Origin": "https://music.apple.com",
+          "Referer": "https://music.apple.com/"
+        },
+        signal: AbortSignal.timeout(6000)
+      }
+    );
+    lastStatus = res.status;
+    if (!res.ok) continue;
+    const data = JSON.parse(await res.text());
+    const songs = data?.results?.songs?.data || [];
+    const results = songs
+      .map((song) => {
+        const a = song.attributes || {};
+        return {
+          trackId: Number(song.id) || song.id,
+          trackName: a.name || "",
+          artistName: a.artistName || "",
+          collectionName: a.albumName || "",
+          artworkUrl100: String(a.artwork?.url || "").replace("{w}x{h}", "100x100"),
+          previewUrl: a.previews?.[0]?.url || "",
+          trackViewUrl: a.url || ""
+        };
+      })
+      .filter((r) => r.previewUrl && r.trackName);
+    if (results.length) return { resultCount: results.length, results };
+  }
+  throw new Error(`Apple catalog search failed (HTTP ${lastStatus})`);
+}
+
 function getHktNow() {
   const hkt = new Date(Date.now() + 8 * 3600000);
   const y = hkt.getUTCFullYear();
@@ -385,18 +471,59 @@ export default {
         });
       }
       try {
-        const res = await fetch(`${GAS_MUSIC_URL}?term=${encodeURIComponent(term)}`, {
-          redirect: "follow",
-          signal: AbortSignal.timeout(6000)
-        });
-        const txt = await res.text();
-        return new Response(txt, {
-          status: res.ok ? 200 : res.status,
-          headers: {
-            ...corsHeaders,
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "public, max-age=600"
+        // Apple rate-limits some Worker egress IPs (HTTP 429 on /search) and the
+        // old Google Apps Script proxy now returns HTML, so try several Apple
+        // endpoints in turn, then Deezer (LinkUp already understands its format).
+        const q = encodeURIComponent(term);
+        const sources = [
+          `https://itunes.apple.com/WebObjects/MZStoreServices.woa/ws/wsSearch?term=${q}&country=HK&media=music&entity=song&limit=15`,
+          `https://itunes.apple.com/hk/search?term=${q}&media=music&entity=song&limit=15`,
+          `https://itunes.apple.com/search?media=music&entity=song&country=HK&limit=15&term=${q}`,
+          `https://api.deezer.com/search?q=${q}&limit=15`
+        ];
+        const headers = {
+          "Accept": "application/json",
+          "Accept-Language": "zh-HK,zh;q=0.9,en;q=0.8",
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        };
+        const errors = [];
+        try {
+          const catalog = await searchAppleCatalog(term, headers);
+          return new Response(JSON.stringify(catalog), {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=600"
+            }
+          });
+        } catch (e) {
+          errors.push(`catalog: ${e.message}`);
+        }
+        for (const sourceUrl of sources) {
+          try {
+            const res = await fetch(sourceUrl, { headers, signal: AbortSignal.timeout(4500) });
+            const txt = await res.text();
+            let data;
+            try { data = JSON.parse(txt); } catch { errors.push(`non-JSON (HTTP ${res.status})`); continue; }
+            const appleOk = Array.isArray(data.results) && data.results.some((r) => r && r.previewUrl && r.trackName);
+            const deezerOk = Array.isArray(data.data) && data.data.some((r) => r && r.preview && r.title);
+            if (!res.ok || (!appleOk && !deezerOk)) { errors.push(`empty/failed (HTTP ${res.status}, results=${Array.isArray(data.results)?data.results.length:"-"}, data=${Array.isArray(data.data)?data.data.length:"-"})`); continue; }
+            return new Response(JSON.stringify(data), {
+              status: 200,
+              headers: {
+                ...corsHeaders,
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "public, max-age=600"
+              }
+            });
+          } catch (e) {
+            errors.push(e.message);
           }
+        }
+        return new Response(JSON.stringify({ results: [], error: `Music search failed: ${errors.join("; ")}` }), {
+          status: 502,
+          headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" }
         });
       } catch (err) {
         return new Response(JSON.stringify({ results: [], error: err.message }), {
